@@ -35,10 +35,22 @@ SLAVE_PORT = int(os.environ.get("SLAVE_PORT", "18081"))
 SLAVE_DNS_PORT = int(os.environ.get("SLAVE_DNS_PORT", "15353"))
 SLAVE2_PORT = int(os.environ.get("SLAVE2_PORT", "18082"))
 SLAVE2_DNS_PORT = int(os.environ.get("SLAVE2_DNS_PORT", "15354"))
+DEVICE1_PORT = int(os.environ.get("DEVICE1_PORT", "19001"))
+DEVICE2_PORT = int(os.environ.get("DEVICE2_PORT", "19002"))
 
 MASTER = f"http://127.0.0.1:{MASTER_PORT}"
 SLAVE = f"http://127.0.0.1:{SLAVE_PORT}"
 SLAVE2 = f"http://127.0.0.1:{SLAVE2_PORT}"
+
+# Preset metric endpoint table handed to the slave(s), keyed by the IPv4 held
+# in the active A record. Mirrors the docker-compose METRIC_ENDPOINTS setup.
+METRIC_ENDPOINT_MAP = {
+    "10.0.0.1": f"http://127.0.0.1:{DEVICE1_PORT}/metrics",
+    "10.0.0.2": f"http://127.0.0.1:{DEVICE2_PORT}/metrics",
+    "10.0.0.9": f"http://127.0.0.1:{DEVICE1_PORT}/metrics",
+    "10.0.0.10": f"http://127.0.0.1:{DEVICE2_PORT}/metrics",
+}
+METRIC_ENDPOINTS_ENV = ",".join(f"{ip}={url}" for ip, url in METRIC_ENDPOINT_MAP.items())
 
 RESULTS: list[tuple[bool, str, str]] = []
 
@@ -119,15 +131,20 @@ def dns_query(name: str, qtype: int, port: int, timeout: float = 3.0) -> dict:
 
 
 class Node:
-    def __init__(self, name: str, module: str, port: int, env: dict, logdir: str):
+    def __init__(self, name: str, module: str, port: int, env: dict, logdir: str, plain: bool = False):
         self.name, self.module, self.port = name, module, port
         self.env, self.logdir = env, logdir
+        self.plain = plain
         self.proc = None
 
     def start(self):
         log = open(os.path.join(self.logdir, f"{self.name}.log"), "ab")
+        if self.plain:
+            argv = [PYBIN, "-m", self.module]
+        else:
+            argv = [PYBIN, "-m", "uvicorn", self.module, "--host", "127.0.0.1", "--port", str(self.port)]
         self.proc = subprocess.Popen(
-            [PYBIN, "-m", "uvicorn", self.module, "--host", "127.0.0.1", "--port", str(self.port)],
+            argv,
             cwd=REPO, env={**os.environ, **self.env}, stdout=log, stderr=subprocess.STDOUT,
         )
 
@@ -156,6 +173,26 @@ def wait_http(url: str, node: Node, timeout: float = 20.0) -> bool:
     return False
 
 
+def wait_url(url: str, node: Node, timeout: float = 10.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not node.alive():
+            return False
+        status, _ = http("GET", url, timeout=2)
+        if status == 200:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def wait_until(deadline_s: float, predicate, interval: float = 0.1) -> bool:
+    while time.time() < deadline_s:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
 # --------------------------------------------------------------------------
 # test flow
 # --------------------------------------------------------------------------
@@ -168,10 +205,19 @@ def main() -> int:
         "MASTER_URL": MASTER,
         "DNS_PORT": str(SLAVE_DNS_PORT),
         "SYNC_INTERVAL": "0",
+        "METRIC_ENDPOINTS": METRIC_ENDPOINTS_ENV,
     }
     slave = Node("slave", "dnslab.slave_app:app", SLAVE_PORT, slave_env, tmp)
     master = Node("master", "dnslab.master_app:app", MASTER_PORT,
                   {"MASTER_DB": os.path.join(tmp, "master.db")}, tmp)
+    device1 = Node("device1", "dnslab.fake_device", DEVICE1_PORT,
+                   {"DEVICE_ID": "instrument-1", "DEVICE_PORT": str(DEVICE1_PORT)}, tmp, plain=True)
+    device2 = Node("device2", "dnslab.fake_device", DEVICE2_PORT,
+                   {"DEVICE_ID": "instrument-2", "DEVICE_PORT": str(DEVICE2_PORT)}, tmp, plain=True)
+    device1.start()
+    device2.start()
+    assert wait_url(f"http://127.0.0.1:{DEVICE1_PORT}/metrics", device1), "device1 did not start"
+    assert wait_url(f"http://127.0.0.1:{DEVICE2_PORT}/metrics", device2), "device2 did not start"
 
     try:
         # ---- 1. slave up, master down: must report unavailable --------------
@@ -352,7 +398,8 @@ def main() -> int:
         master.start()
         assert wait_http(f"{MASTER}/zone/serial", master), "master did not restart"
         for base, paths in ((MASTER, ("/records", "/records/bulk", "/zone/serial", "/zone/snapshot")),
-                            (SLAVE, ("/sync", "/status"))):
+                            (SLAVE, ("/sync", "/status", "/metrics/sample/{name}",
+                                     "/metrics/readings/{name}", "/metrics/bindings"))):
             st, _ = http("GET", f"{base}/docs")
             check(f"/docs reachable on {base}", st == 200)
             st, spec = http("GET", f"{base}/openapi.json")
@@ -365,9 +412,219 @@ def main() -> int:
         r = dns_query("back.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
         check("new record served after recovery", any(a["value"] == "10.7.7.7" for a in r["answers"]), json.dumps(r))
 
+        # ---- 11. metric sampling basics ------------------------------------
+        print("\n== 11. metric sampling by device name ==")
+        st, body = http("POST", f"{MASTER}/records/bulk", {"records": [
+            {"name": "meter1.lab.test", "ip": "10.0.0.1"},
+            {"name": "meter2.lab.test", "ip": "10.0.0.2"},
+        ]})
+        s_base = body.get("serial")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("sync metric baseline zone", st == 200 and body.get("serial") == s_base, f"got {st} {body}")
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("reading empty before first sample (first binding, reading null)",
+              st == 200 and isinstance(body.get("generation"), int) and body.get("reading") is None
+              and body.get("ip") == "10.0.0.1", json.dumps(body))
+        gen_meter1_v1 = body.get("generation")
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter1.lab.test", {})
+        check("sample dispatched against current A-record IP",
+              st == 200 and body.get("status") == "dispatched"
+              and body.get("ip") == "10.0.0.1" and body.get("generation") == gen_meter1_v1, json.dumps(body))
+        ok = wait_until(time.time() + 5, lambda: http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")[1].get("reading") is not None)
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("reading recorded after probe returns", ok and body.get("reading", {}).get("device_id") == "instrument-1",
+              json.dumps(body))
+        first_reading = body.get("reading")
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter2.lab.test", {})
+        ok2 = wait_until(time.time() + 5, lambda: http("GET", f"{SLAVE}/metrics/readings/meter2.lab.test")[1].get("reading") is not None)
+        st, body2 = http("GET", f"{SLAVE}/metrics/readings/meter2.lab.test")
+        check("meter2 reading comes from the endpoint of its own IP (10.0.0.2)",
+              ok2 and body2.get("reading", {}).get("device_id") == "instrument-2", json.dumps(body2))
+        st, body = http("GET", f"{SLAVE}/metrics/bindings")
+        check("bindings view lists both devices at serial",
+              st == 200 and body.get("serial") == s_base
+              and {b["name"] for b in body.get("bindings", [])} == {"meter1.lab.test", "meter2.lab.test"},
+              json.dumps(body))
+        st, body = http("GET", f"{SLAVE}/metrics/readings/nope.lab.test")
+        check("unknown device -> 404 (no active A record)", st == 404, f"got {st} {body}")
+
+        # ---- 12. late sample across a re-address is discarded --------------
+        print("\n== 12. probe in flight across re-address -> dropped ==")
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter1.lab.test", {"delay": 2.0})
+        check("slow probe dispatched on the first meter1 generation",
+              st == 200 and body.get("generation") == gen_meter1_v1, json.dumps(body))
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("inflight counter shows the probe in flight", st == 200 and body.get("inflight") >= 1, json.dumps(body))
+        # Re-address BEFORE the slow probe returns.
+        st, body = http("PUT", f"{MASTER}/records/meter1.lab.test", {"ip": "10.0.0.9"})
+        s_move = body.get("serial")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("sync re-address version", st == 200 and body.get("serial") == s_move, f"got {st} {body}")
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("reading immediately empty after re-address; generation bumped",
+              st == 200 and body.get("reading") is None and body.get("generation") > gen_meter1_v1
+              and body.get("ip") == "10.0.0.9", json.dumps(body))
+        gen_meter1_v2 = body.get("generation")
+        time.sleep(2.2)  # let the old (first-generation) probe come back
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("late old-binding probe discarded (reading stays null, new generation)",
+              body.get("reading") is None and body.get("generation") == gen_meter1_v2 and body.get("inflight") == 0,
+              json.dumps(body))
+        st, body = http("GET", f"{SLAVE}/status")
+        check("probe accounting shows a dropped stale probe",
+              body.get("probes", {}).get("dropped_stale", 0) >= 1, json.dumps(body))
+        # A fresh sample on the new binding works and records a new reading.
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter1.lab.test", {})
+        ok = wait_until(time.time() + 5, lambda: http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")[1].get("reading") is not None)
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("new binding accepts its own samples (new generation)",
+              ok and body.get("generation") == gen_meter1_v2 and body.get("reading", {}).get("device_id") == "instrument-1",
+              json.dumps(body))
+
+        # ---- 13. same-address republish keeps binding & in-flight probes ---
+        print("\n== 13. version change without address change keeps binding ==")
+        st, body = http("PUT", f"{MASTER}/records/meter1.lab.test", {"ip": "10.0.0.9", "ttl": 120})
+        s_sameip = body.get("serial")
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter1.lab.test", {"delay": 1.5})
+        gen_before = body.get("generation")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("sync same-IP new version", st == 200 and body.get("serial") == s_sameip, f"got {st} {body}")
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("generation and reading kept when IP unchanged",
+              body.get("generation") == gen_before and body.get("reading") is not None
+              and body.get("ip") == "10.0.0.9", json.dumps(body))
+        ok = wait_until(time.time() + 5, lambda: http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")[1].get("reading", {}).get("seq", 0) > (first_reading or {}).get("seq", 0))
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("in-flight probe from before the republish is still accepted", ok, json.dumps(body))
+
+        # ---- 14. delete record empties reading; restore same IP = new gen ---
+        print("\n== 14. delete -> empty; same address restored -> old probes still dropped ==")
+        st, pre = http("GET", f"{SLAVE}/metrics/readings/meter2.lab.test")
+        meter2_old_gen = pre.get("generation")
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter2.lab.test", {"delay": 2.0})
+        check("meter2 slow probe dispatched on its current generation",
+              st == 200 and body.get("generation") == meter2_old_gen, json.dumps(body))
+        st, body = http("DELETE", f"{MASTER}/records/meter2.lab.test")
+        s_del = body.get("serial")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("sync deletion version", st == 200 and body.get("serial") == s_del, f"got {st} {body}")
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter2.lab.test")
+        check("deleted record -> 404, no current reading", st == 404, f"got {st} {body}")
+        # Re-create at the SAME address the old probe was sent to.
+        st, body = http("PUT", f"{MASTER}/records/meter2.lab.test", {"ip": "10.0.0.2"})
+        s_readd = body.get("serial")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("sync re-add version", st == 200 and body.get("serial") == s_readd, f"got {st} {body}")
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter2.lab.test")
+        check("re-added same IP gets a fresh unique generation with empty reading (new binding)",
+              st == 200 and body.get("generation") != meter2_old_gen and body.get("reading") is None,
+              json.dumps(body))
+        readd_gen = body.get("generation")
+        time.sleep(2.2)  # the pre-deletion (old binding) probe returns now
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter2.lab.test")
+        check("old-binding probe dropped even though the address was restored",
+              body.get("reading") is None and body.get("generation") == readd_gen, json.dumps(body))
+
+        # ---- 15. failed probe does not overwrite the last good reading ------
+        print("\n== 15. probe failure keeps last good reading ==")
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter1.lab.test", {})
+        ok = wait_until(time.time() + 5, lambda: http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")[1].get("reading") is not None)
+        st, before = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("baseline reading present before fault", ok and before.get("reading") is not None, json.dumps(before))
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter1.lab.test", {"fail": True})
+        check("failing probe dispatched", st == 200 and body.get("status") == "dispatched", json.dumps(body))
+        ok = wait_until(time.time() + 5, lambda: http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")[1].get("last_error") is not None)
+        st, after = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("500 probe recorded as last_error but did NOT overwrite the reading",
+              ok and after.get("last_error") is not None and after.get("reading") == before.get("reading"),
+              json.dumps(after))
+        st, body = http("GET", f"{SLAVE}/status")
+        check("probe accounting counts the failure separately",
+              body.get("probes", {}).get("failed", 0) >= 1, json.dumps(body))
+        # A subsequent healthy probe clears the error and refreshes the reading.
+        st, body = http("POST", f"{SLAVE}/metrics/sample/meter1.lab.test", {})
+        ok = wait_until(time.time() + 5, lambda: http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")[1].get("last_error") is None)
+        st, after = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("healthy re-sample clears the error and keeps a reading",
+              ok and after.get("last_error") is None and after.get("reading") is not None, json.dumps(after))
+
+        # ---- 16. readings survive a slave restart ---------------------------
+        print("\n== 16. bindings and readings survive slave restart ==")
+        st, before = http("GET", f"{SLAVE}/metrics/bindings")
+        before_view = {b["name"]: {"ip": b["ip"], "generation": b["generation"],
+                                   "reading": b["reading"], "sampled_at": b["sampled_at"]}
+                       for b in before.get("bindings", [])}
+        slave.stop()
+        time.sleep(0.5)
+        slave.start()
+        assert wait_http(f"{SLAVE}/status", slave), "slave did not restart"
+        st, after = http("GET", f"{SLAVE}/metrics/bindings")
+        after_view = {b["name"]: {"ip": b["ip"], "generation": b["generation"],
+                                  "reading": b["reading"], "sampled_at": b["sampled_at"]}
+                      for b in after.get("bindings", [])}
+        check("bindings, generations and last readings restored from SQLite after restart",
+              st == 200 and after_view == before_view and before_view, json.dumps(after_view))
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter1.lab.test")
+        check("meter1 reading directly queryable after restart",
+              body.get("reading") is not None and body.get("generation") == before_view["meter1.lab.test"]["generation"],
+              json.dumps(body))
+
+        # ---- 17. failed snapshot apply keeps old bindings and readings ------
+        print("\n== 17. apply failure keeps previous bindings and readings ==")
+        st, body = http("PUT", f"{MASTER}/records/meter1.lab.test", {"ip": "10.0.0.1"})
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("normal sync still works before fault injection", st == 200 and body.get("applied") is True, f"got {st} {body}")
+        # Baseline captured AFTER the last successful apply: this is what a
+        # failed next apply must leave untouched.
+        st, before = http("GET", f"{SLAVE}/metrics/bindings")
+        before_serial = before.get("serial")
+        before_tuples = {b["name"]: (b["ip"], b["generation"], b["reading"], b["sampled_at"])
+                         for b in before.get("bindings", [])}
+        st, body = http("PUT", f"{MASTER}/records/meter2.lab.test", {"ip": "10.0.0.10"})
+        new_pending_serial = body.get("serial")
+        slave.stop()
+        fault_env = dict(slave_env)
+        fault_env["SLAVE_SIMULATE_APPLY_FAILURE"] = "1"
+        faulty = Node("slave-fault", "dnslab.slave_app:app", SLAVE_PORT, fault_env, tmp)
+        try:
+            faulty.start()
+            assert wait_http(f"{SLAVE}/status", faulty), "faulty slave did not start"
+            st, body = http("POST", f"{SLAVE}/sync", {})
+            check("forced apply failure -> 502", st == 502, f"got {st} {body}")
+            st, body = http("GET", f"{SLAVE}/metrics/bindings")
+            check("old bindings and readings intact after failed apply",
+                  st == 200 and body.get("serial") == before_serial
+                  and {b["name"]: (b["ip"], b["generation"], b["reading"], b["sampled_at"])
+                       for b in body.get("bindings", [])} == before_tuples,
+                  json.dumps(body))
+            r = dns_query("meter1.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+            check("DNS still serves the previous version after failed apply",
+                  any(a["value"] == "10.0.0.1" for a in r["answers"]), json.dumps(r))
+        finally:
+            faulty.stop()
+        time.sleep(0.5)
+        # Restart again without the fault switch: durable state is still the old one.
+        slave.start()
+        assert wait_http(f"{SLAVE}/status", slave), "slave did not restart"
+        st, body = http("GET", f"{SLAVE}/metrics/bindings")
+        check("after restart post-failure: previous bindings/readings still queryable",
+              body.get("serial") == before_serial
+              and {b["name"]: (b["ip"], b["generation"], b["reading"], b["sampled_at"])
+                   for b in body.get("bindings", [])} == before_tuples,
+              json.dumps(body))
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("next normal sync applies the pending version once fault switch is off",
+              st == 200 and body.get("applied") is True and body.get("serial") == new_pending_serial,
+              f"got {st} {body}")
+        st, body = http("GET", f"{SLAVE}/metrics/readings/meter2.lab.test")
+        check("meter2 re-address to 10.0.0.10 now active with fresh generation and empty reading",
+              body.get("ip") == "10.0.0.10" and body.get("reading") is None, json.dumps(body))
+
     finally:
         slave.stop()
         master.stop()
+        device1.stop()
+        device2.stop()
 
     failed = [r for r in RESULTS if not r[0]]
     print(f"\n{'=' * 60}\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed; logs in {tmp}")

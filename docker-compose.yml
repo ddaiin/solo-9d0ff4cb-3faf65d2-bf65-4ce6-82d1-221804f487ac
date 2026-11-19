@@ -23,14 +23,43 @@ services:
       MASTER_URL: http://master:8000
       DNS_PORT: "5353"
       SYNC_INTERVAL: "0"   # 0 = sync only via POST /sync (e.g. from /docs)
+      # Preset metric endpoints keyed by the IPv4 currently held in the A
+      # record. The slave resolves a sampled device name to its active IP and
+      # looks the endpoint up here. The .9/.10 entries support the re-address
+      # demo (move a record to a new address and back).
+      METRIC_ENDPOINTS: >-
+        10.0.0.1=http://device1:9000/metrics,
+        10.0.0.2=http://device2:9000/metrics,
+        10.0.0.9=http://device1:9000/metrics,
+        10.0.0.10=http://device2:9000/metrics
     volumes:
-      - slave-data:/data   # persists the last good version across restarts
+      - slave-data:/data   # persists the last good version, bindings and readings
     ports:
       - "8001:8000"        # HTTP API + /docs
       - "5353:5353/udp"    # DNS
     depends_on:
       master:
         condition: service_healthy
+
+  # Stand-in lab instruments: stdlib HTTP services exposing GET /metrics.
+  # ?delay=secs holds a response (late-sample demo); ?fail=1 returns HTTP 500.
+  device1:
+    build: .
+    command: python -m dnslab.fake_device
+    environment:
+      DEVICE_ID: instrument-1
+      DEVICE_PORT: "9000"
+    ports:
+      - "9001:9000"
+
+  device2:
+    build: .
+    command: python -m dnslab.fake_device
+    environment:
+      DEVICE_ID: instrument-2
+      DEVICE_PORT: "9000"
+    ports:
+      - "9002:9000"
 
 volumes:
   master-data:
